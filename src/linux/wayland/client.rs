@@ -84,7 +84,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
-    kinetic::Kinetic,
+    kinetic::{FrameDelta, Phase, ScrollAxis, ScrollSourceKind, ScrollTracker},
     window::{ImeInput, WaylandWindowStatePtr},
 };
 
@@ -395,25 +395,13 @@ pub(crate) struct WaylandClientState {
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
-    axis_source: AxisSource,
     pub mouse_location: Option<Point<Pixels>>,
-    continuous_scroll_delta: Option<Point<Pixels>>,
-    discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
     horizontal_modifier: f32,
-    scroll_event_received: bool,
-    // Ritornel: a touchpad's scroll phases and its coast (`kinetic.rs`):
-    // this pointer frame's source, the axes (vertical, horizontal) it
-    // scrolled and when, and its last lift; whether fingers are scrolling,
-    // on which axes; and the window a coast scrolls.
+    // Ritornel: Wayland scroll accumulation, touchpad phases, and coasting
+    // (`kinetic.rs`), plus the hold gesture and the window a coast scrolls.
     hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
-    kinetic: Kinetic,
-    frame_axis_source: Option<AxisSource>,
-    frame_axes: [bool; 2],
-    frame_axis_time: Option<u32>,
-    axis_stop_time: Option<u32>,
-    finger_scrolling: bool,
-    finger_axes: [bool; 2],
+    scroll: ScrollTracker,
     coast_window: Option<WaylandWindowStatePtr>,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
@@ -577,26 +565,20 @@ impl WaylandClientState {
     // Ritornel: fingers resting on the touchpad or a new scroll catch a
     // coast, and a flick that follows may add the speed it had.
     fn catch_coast(&mut self) {
-        self.kinetic.catch(Instant::now());
+        self.scroll.catch_coast(Instant::now());
         self.coast_window = None;
     }
 
     // Ritornel: a click, a pinch or a mouse wheel ends a coast.
     fn end_coast(&mut self) {
-        self.kinetic.end();
+        self.scroll.end_coast();
         self.coast_window = None;
     }
 
     // Ritornel: the pointer leaving, its window closing or a new pointer
     // forget the touchpad's scroll altogether.
     fn forget_scroll(&mut self) {
-        self.kinetic = Kinetic::default();
-        self.frame_axis_source = None;
-        self.frame_axes = [false; 2];
-        self.frame_axis_time = None;
-        self.axis_stop_time = None;
-        self.finger_scrolling = false;
-        self.finger_axes = [false; 2];
+        self.scroll = ScrollTracker::default();
         self.coast_window = None;
     }
 
@@ -1166,20 +1148,10 @@ impl WaylandConnection {
                 platform: false,
             },
             capslock: Capslock { on: false },
-            scroll_event_received: false,
             hold_gesture: None,
-            kinetic: Kinetic::default(),
-            frame_axis_source: None,
-            frame_axes: [false; 2],
-            frame_axis_time: None,
-            axis_stop_time: None,
-            finger_scrolling: false,
-            finger_axes: [false; 2],
+            scroll: ScrollTracker::default(),
             coast_window: None,
-            axis_source: AxisSource::Wheel,
             mouse_location: None,
-            continuous_scroll_delta: None,
-            discrete_scroll_delta: None,
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
             button_pressed: None,
@@ -1763,7 +1735,7 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
                 .as_ref()
                 .is_some_and(|coasting| coasting.ptr_eq(&window))
             && let Some(position) = state.mouse_location
-            && let Some((delta, going)) = state.kinetic.step(Instant::now())
+            && let Some((delta, going)) = state.scroll.step_coast(Instant::now())
         {
             if !going {
                 state.coast_window = None;
@@ -2687,25 +2659,29 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
 
             // Axis Events
+            // Ritornel: accumulate every axis event and resolve wheel vs.
+            // continuous dispatch, touchpad phases, and coasting at `Frame`,
+            // regardless of the order the compositor sends them.
             wl_pointer::Event::AxisSource {
                 axis_source: WEnum::Value(axis_source),
             } => {
-                state.axis_source = axis_source;
-                // Ritornel: the source of this frame's scroll alone.
-                state.frame_axis_source = Some(axis_source);
+                let source = match axis_source {
+                    AxisSource::Wheel => ScrollSourceKind::Wheel,
+                    AxisSource::Finger => ScrollSourceKind::Finger,
+                    _ => ScrollSourceKind::Other,
+                };
+                state.scroll.axis_source(source);
             }
             wl_pointer::Event::Axis {
                 time,
                 axis: WEnum::Value(axis),
                 value,
             } => {
-                if state.axis_source == AxisSource::Wheel {
-                    return;
-                }
-                // Ritornel: whether it is a touchpad's is known at the
-                // frame's end, which its source may come just before.
-                state.frame_axis_time = Some(time);
-                state.frame_axes[usize::from(axis == wl_pointer::Axis::HorizontalScroll)] = true;
+                let raw_axis = if axis == wl_pointer::Axis::HorizontalScroll {
+                    ScrollAxis::Horizontal
+                } else {
+                    ScrollAxis::Vertical
+                };
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -2716,26 +2692,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
                     _ => 1.0,
                 };
-                state.scroll_event_received = true;
-                let scroll_delta = state
-                    .continuous_scroll_delta
-                    .get_or_insert(point(px(0.0), px(0.0)));
                 let modifier = 3.0;
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += px(value as f32 * modifier * axis_modifier);
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += px(value as f32 * modifier * axis_modifier);
-                    }
+                let amount = value as f32 * modifier * axis_modifier;
+                let delta = match axis {
+                    wl_pointer::Axis::VerticalScroll => [0.0, amount],
+                    wl_pointer::Axis::HorizontalScroll => [amount, 0.0],
                     _ => unreachable!(),
-                }
+                };
+                state.scroll.axis(time, raw_axis, delta);
             }
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(axis),
                 discrete,
             } => {
-                state.scroll_event_received = true;
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -2746,23 +2715,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
                     _ => 1.0,
                 };
-
-                let scroll_delta = state.discrete_scroll_delta.get_or_insert(point(0.0, 0.0));
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += discrete as f32 * axis_modifier * SCROLL_LINES;
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += discrete as f32 * axis_modifier * SCROLL_LINES;
-                    }
+                let lines = discrete as f32 * axis_modifier * SCROLL_LINES;
+                let delta = match axis {
+                    wl_pointer::Axis::VerticalScroll => [0.0, lines],
+                    wl_pointer::Axis::HorizontalScroll => [lines, 0.0],
                     _ => unreachable!(),
-                }
+                };
+                state.scroll.discrete(delta);
             }
             wl_pointer::Event::AxisValue120 {
                 axis: WEnum::Value(axis),
                 value120,
             } => {
-                state.scroll_event_received = true;
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -2773,109 +2737,72 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
                     _ => unreachable!(),
                 };
-
-                let scroll_delta = state.discrete_scroll_delta.get_or_insert(point(0.0, 0.0));
                 let wheel_percent = value120 as f32 / 120.0;
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += wheel_percent * axis_modifier * SCROLL_LINES;
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += wheel_percent * axis_modifier * SCROLL_LINES;
-                    }
+                let lines = wheel_percent * axis_modifier * SCROLL_LINES;
+                let delta = match axis {
+                    wl_pointer::Axis::VerticalScroll => [0.0, lines],
+                    wl_pointer::Axis::HorizontalScroll => [lines, 0.0],
                     _ => unreachable!(),
-                }
+                };
+                state.scroll.discrete(delta);
             }
-            // Ritornel: the fingers stopped moving on one axis, which the
-            // other may go on scrolling.
+            // Ritornel: defer axis stops until `Frame` so same-frame zero
+            // deltas or single-frame flicks cannot re-arm a stopped axis.
             wl_pointer::Event::AxisStop {
                 time,
                 axis: WEnum::Value(axis),
             } => {
-                let moving =
-                    &mut state.finger_axes[usize::from(axis == wl_pointer::Axis::HorizontalScroll)];
-                if std::mem::take(moving) {
-                    state.axis_stop_time = Some(time);
-                    state.scroll_event_received = true;
-                }
+                let raw_axis = if axis == wl_pointer::Axis::HorizontalScroll {
+                    ScrollAxis::Horizontal
+                } else {
+                    ScrollAxis::Vertical
+                };
+                state.scroll.axis_stop(time, raw_axis);
             }
             wl_pointer::Event::Frame => {
-                // Ritornel: a touchpad's scroll is the frame's if its source
-                // says so, and its axes join the fingers'.
-                let finger = state.frame_axis_source.take() == Some(AxisSource::Finger);
-                let frame_axes = std::mem::take(&mut state.frame_axes);
-                let frame_axis_time = state.frame_axis_time.take();
-                let finger_time = frame_axis_time.filter(|_| finger);
-                if finger {
-                    for (moving, scrolled) in state.finger_axes.iter_mut().zip(frame_axes) {
-                        *moving |= scrolled;
-                    }
+                // Ritornel: a touchpad's scroll is Started, Moved and Ended,
+                // as on macOS, and coasts after it ends, as its momentum does
+                // there.
+                let result = state.scroll.frame(Instant::now());
+                if !state.scroll.is_coasting() {
+                    state.coast_window = None;
                 }
-                if state.scroll_event_received {
-                    state.scroll_event_received = false;
-                    let continuous = state.continuous_scroll_delta.take();
-                    let discrete = state.discrete_scroll_delta.take();
-                    // Ritornel: a touchpad's scroll is Started, Moved and
-                    // Ended, as on macOS, and coasts after it ends, as its
-                    // momentum does there.
-                    let stop_time = state.axis_stop_time.take();
-                    // Fingers catch a coast; a mouse wheel ends it.
-                    if finger_time.is_some() {
-                        state.catch_coast();
-                    } else if continuous.is_some() || discrete.is_some() {
-                        state.end_coast();
-                    }
-                    let mut deltas = Vec::new();
-                    if let Some(continuous) = continuous {
-                        let touch_phase = match finger_time {
-                            Some(time) => {
-                                state.kinetic.scroll(
-                                    time,
-                                    [f64::from(continuous.x), f64::from(continuous.y)],
-                                );
-                                if std::mem::replace(&mut state.finger_scrolling, true) {
-                                    TouchPhase::Moved
-                                } else {
-                                    TouchPhase::Started
-                                }
-                            }
-                            None => TouchPhase::Moved,
-                        };
-                        deltas.push((ScrollDelta::Pixels(continuous), touch_phase));
-                    } else if let Some(discrete) = discrete {
-                        deltas.push((ScrollDelta::Lines(discrete), TouchPhase::Moved));
-                    }
-                    // The fingers lifted once neither axis moves.
-                    let mut coasts = false;
-                    if let Some(time) = stop_time
-                        && state.finger_axes == [false; 2]
-                        && std::mem::take(&mut state.finger_scrolling)
-                    {
-                        deltas.push((ScrollDelta::Pixels(Point::default()), TouchPhase::Ended));
-                        coasts = state.kinetic.lift(time, Instant::now());
-                    }
-                    let Some(window) = state.mouse_focused_window.clone() else {
-                        state.forget_scroll();
-                        return;
+                if result.events.is_empty() {
+                    return;
+                }
+                let Some(window) = state.mouse_focused_window.clone() else {
+                    state.forget_scroll();
+                    return;
+                };
+                let Some(position) = state.mouse_location else {
+                    state.forget_scroll();
+                    return;
+                };
+                let modifiers = state.modifiers;
+                if result.start_coast {
+                    state.coast_window = Some(window.clone());
+                }
+                drop(state);
+                for (delta, phase) in result.events {
+                    let delta = match delta {
+                        FrameDelta::Pixels([x, y]) => ScrollDelta::Pixels(point(px(x), px(y))),
+                        FrameDelta::Lines([x, y]) => ScrollDelta::Lines(point(x, y)),
                     };
-                    let position = state.mouse_location.unwrap();
-                    let modifiers = state.modifiers;
-                    if coasts {
-                        state.coast_window = Some(window.clone());
-                    }
-                    drop(state);
-                    for (delta, touch_phase) in deltas {
-                        window.handle_input(PlatformInput::Scroll(ScrollEvent {
-                            position,
-                            delta,
-                            modifiers,
-                            touch_phase,
-                            source: ScrollSource::Pointer,
-                        }));
-                    }
-                    if coasts {
-                        window.request_redraw();
-                    }
+                    let touch_phase = match phase {
+                        Phase::Started => TouchPhase::Started,
+                        Phase::Moved => TouchPhase::Moved,
+                        Phase::Ended => TouchPhase::Ended,
+                    };
+                    window.handle_input(PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta,
+                        modifiers,
+                        touch_phase,
+                        source: ScrollSource::Pointer,
+                    }));
+                }
+                if result.start_coast {
+                    window.request_redraw();
                 }
             }
             _ => {}
@@ -2911,7 +2838,7 @@ impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for Wayl
         let mut state = client.borrow_mut();
         match event {
             zwp_pointer_gesture_hold_v1::Event::Begin { .. } => state.catch_coast(),
-            zwp_pointer_gesture_hold_v1::Event::End { cancelled: 0, .. } => state.kinetic.let_go(),
+            zwp_pointer_gesture_hold_v1::Event::End { cancelled: 0, .. } => state.scroll.let_go(),
             _ => {}
         }
     }

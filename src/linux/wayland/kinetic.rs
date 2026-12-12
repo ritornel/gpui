@@ -1,8 +1,8 @@
-//! Kinetic scrolling for a touchpad, added by Ritornel to GPUI's Wayland
-//! backend (`README.md` at the root of this repository). It depends on
-//! nothing but the standard library, so that its tests run with `rustc
-//! --test` alone: this crate's own tests need GPUI's test support, which
-//! the published crate leaves out.
+//! Wayland scroll-frame resolution and touchpad kinetic scrolling, added by
+//! Ritornel to GPUI's Wayland backend (`README.md` at the root of this
+//! repository). It depends on nothing but the standard library, so that its
+//! tests run with `rustc --test` alone: this crate's own tests need GPUI's
+//! test support, which the published crate leaves out.
 //!
 //! A compositor sends a touchpad's scroll while the fingers move and an
 //! `axis_stop` when they lift, and nothing after: the toolkit coasts. This
@@ -172,6 +172,227 @@ impl Kinetic {
         }
         Some((delta, going))
     }
+
+    /// Whether a coast is currently running.
+    pub(crate) fn is_coasting(&self) -> bool {
+        self.coast.is_some()
+    }
+}
+
+/// Compositor scroll axis (before Shift remapping), used to match
+/// `wl_pointer.axis` against `wl_pointer.axis_stop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollAxis {
+    Vertical,
+    Horizontal,
+}
+
+impl ScrollAxis {
+    fn index(self) -> usize {
+        match self {
+            Self::Vertical => 0,
+            Self::Horizontal => 1,
+        }
+    }
+}
+
+/// The scroll source reported by `wl_pointer.axis_source`, reduced to what
+/// governs wheel-vs-continuous dispatch and touchpad coasting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollSourceKind {
+    Wheel,
+    Finger,
+    Other,
+}
+
+/// Scroll movement emitted by a completed `wl_pointer.frame`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum FrameDelta {
+    Pixels([f32; 2]),
+    Lines([f32; 2]),
+}
+
+/// Touch phase paired with each scroll event from a `wl_pointer.frame`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Started,
+    Moved,
+    Ended,
+}
+
+/// Output of a `wl_pointer.frame`: up to two scroll events (movement and/or
+/// lift) and whether a kinetic coast began.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct FrameResult {
+    pub(crate) events: Vec<(FrameDelta, Phase)>,
+    pub(crate) start_coast: bool,
+}
+
+/// Events accumulated within a single `wl_pointer.frame`, cleared together on
+/// commit so nothing leaks across frames.
+#[derive(Debug, Default)]
+struct PendingFrame {
+    source: Option<ScrollSourceKind>,
+    axis_time: Option<u32>,
+    /// Raw compositor axes (vertical = 0, horizontal = 1) with non-zero
+    /// movement in this frame, before Shift remapping, to match `axis_stop`.
+    axes: [bool; 2],
+    /// Stop timestamp per raw compositor axis for `axis_stop` events in this
+    /// frame.
+    stopped: [Option<u32>; 2],
+    continuous: Option<[f32; 2]>,
+    discrete: Option<[f32; 2]>,
+}
+
+/// Accumulates Wayland `wl_pointer` axis events across a pointer frame and
+/// resolves scroll phases and kinetic coasting at `wl_pointer.frame`.
+///
+/// The Wayland protocol does not fix the order of `axis`, `axis_source`,
+/// `axis_discrete`/`axis_value120`, and `axis_stop` within a frame, and
+/// compositors such as Hyprland send `axis` before `axis_source` as well as a
+/// zero-valued `axis` alongside `axis_stop` on lift. Deferring both
+/// wheel-vs-continuous selection and axis stops until `frame()` handles every
+/// compositor order uniformly.
+#[derive(Debug, Default)]
+pub(crate) struct ScrollTracker {
+    kinetic: Kinetic,
+    pending: PendingFrame,
+    /// Raw compositor axes currently active in a touchpad scroll gesture.
+    finger_axes: [bool; 2],
+}
+
+impl ScrollTracker {
+    /// Records `wl_pointer.axis_source` for the current frame.
+    pub(crate) fn axis_source(&mut self, source: ScrollSourceKind) {
+        self.pending.source = Some(source);
+    }
+
+    /// Records a `wl_pointer.axis` movement for the current frame.
+    ///
+    /// Zero-valued deltas (sent alongside `axis_stop` by compositors such as
+    /// Hyprland) are ignored so they neither mark an axis active nor emit
+    /// bogus movement.
+    pub(crate) fn axis(&mut self, time: u32, raw_axis: ScrollAxis, delta: [f32; 2]) {
+        if delta == [0.0, 0.0] {
+            return;
+        }
+        self.pending.axis_time = Some(time);
+        self.pending.axes[raw_axis.index()] = true;
+        let acc = self.pending.continuous.get_or_insert([0.0, 0.0]);
+        acc[0] += delta[0];
+        acc[1] += delta[1];
+    }
+
+    /// Records a `wl_pointer.axis_discrete` or `axis_value120` step for the
+    /// current frame.
+    pub(crate) fn discrete(&mut self, lines: [f32; 2]) {
+        if lines == [0.0, 0.0] {
+            return;
+        }
+        let acc = self.pending.discrete.get_or_insert([0.0, 0.0]);
+        acc[0] += lines[0];
+        acc[1] += lines[1];
+    }
+
+    /// Records `wl_pointer.axis_stop` for the current frame; applied in
+    /// `frame()` after any movement in the same frame.
+    pub(crate) fn axis_stop(&mut self, time: u32, raw_axis: ScrollAxis) {
+        self.pending.stopped[raw_axis.index()] = Some(time);
+    }
+
+    /// Commits the accumulated pointer frame at `now`.
+    pub(crate) fn frame(&mut self, now: Instant) -> FrameResult {
+        let frame = std::mem::take(&mut self.pending);
+
+        let use_discrete = frame.source == Some(ScrollSourceKind::Wheel)
+            || (frame.source.is_none() && frame.discrete.is_some());
+        let continuous = if use_discrete { None } else { frame.continuous };
+
+        let finger = frame.source == Some(ScrollSourceKind::Finger);
+        let finger_time = frame.axis_time.filter(|_| finger && continuous.is_some());
+        let was_scrolling = self.finger_axes != [false; 2];
+        if finger_time.is_some() {
+            for (moving, scrolled) in self.finger_axes.iter_mut().zip(frame.axes) {
+                *moving |= scrolled;
+            }
+        }
+
+        // Fingers catch a coast; a mouse wheel or other non-finger scroll ends it.
+        if finger_time.is_some() {
+            self.kinetic.catch(now);
+        } else if frame.continuous.is_some() || frame.discrete.is_some() {
+            self.kinetic.end();
+        }
+
+        let mut result = FrameResult::default();
+        if let Some(delta) = continuous {
+            let phase = match finger_time {
+                Some(time) => {
+                    self.kinetic
+                        .scroll(time, [f64::from(delta[0]), f64::from(delta[1])]);
+                    if was_scrolling {
+                        Phase::Moved
+                    } else {
+                        Phase::Started
+                    }
+                }
+                None => Phase::Moved,
+            };
+            result.events.push((FrameDelta::Pixels(delta), phase));
+        } else if let Some(delta) = frame.discrete {
+            result.events.push((FrameDelta::Lines(delta), Phase::Moved));
+        }
+
+        // Clear stopped axes after applying this frame's movement, so both
+        // zero-delta lift frames and single-frame flicks release the axis.
+        // Ignore stops explicitly tagged with a non-finger source (e.g. a
+        // TrackPoint's `Continuous` stop) while still accepting omitted source.
+        let mut stop_time = None;
+        if matches!(frame.source, None | Some(ScrollSourceKind::Finger)) {
+            for (moving, stopped) in self.finger_axes.iter_mut().zip(frame.stopped) {
+                if let Some(time) = stopped
+                    && std::mem::take(moving)
+                {
+                    stop_time = Some(time);
+                }
+            }
+        }
+        if let Some(time) = stop_time
+            && self.finger_axes == [false; 2]
+        {
+            result
+                .events
+                .push((FrameDelta::Pixels([0.0, 0.0]), Phase::Ended));
+            result.start_coast = self.kinetic.lift(time, now);
+        }
+
+        result
+    }
+
+    /// Fingers resting on the touchpad (hold gesture) catch an active coast.
+    pub(crate) fn catch_coast(&mut self, now: Instant) {
+        self.kinetic.catch(now);
+    }
+
+    /// Fingers that caught a coast lifted without scrolling.
+    pub(crate) fn let_go(&mut self) {
+        self.kinetic.let_go();
+    }
+
+    /// A click or pinch ends any active coast.
+    pub(crate) fn end_coast(&mut self) {
+        self.kinetic.end();
+    }
+
+    /// Advances an active coast to `now`.
+    pub(crate) fn step_coast(&mut self, now: Instant) -> Option<([f64; 2], bool)> {
+        self.kinetic.step(now)
+    }
+
+    /// Whether a kinetic coast is currently active.
+    pub(crate) fn is_coasting(&self) -> bool {
+        self.kinetic.is_coasting()
+    }
 }
 
 /// What a flick at `velocity` gains from one at `before` it interrupted, on
@@ -305,5 +526,355 @@ mod tests {
         assert_eq!(added(300., 1000.), 0.);
         assert_eq!(added(10_000., 1000.), 6000.);
         assert_eq!(added(500., 0.), 0.);
+    }
+
+    /// Sends a touchpad scroll in Hyprland's wire order (`axis` before
+    /// `axis_source`, then `axis(0.0)` + `axis_source` + `axis_stop` on lift).
+    fn hyprland_vertical_flick(
+        tracker: &mut ScrollTracker,
+        from_ms: u32,
+        steps: u32,
+        each: f32,
+        now: Instant,
+    ) -> FrameResult {
+        for step in 0..steps {
+            let t = from_ms + step * 10;
+            tracker.axis(t, ScrollAxis::Vertical, [0.0, each]);
+            tracker.axis_source(ScrollSourceKind::Finger);
+            let frame = tracker.frame(now);
+            let expected_phase = if step == 0 {
+                Phase::Started
+            } else {
+                Phase::Moved
+            };
+            assert_eq!(
+                frame,
+                FrameResult {
+                    events: vec![(FrameDelta::Pixels([0.0, each]), expected_phase)],
+                    start_coast: false,
+                }
+            );
+        }
+        let lift_ms = from_ms + steps * 10;
+        tracker.axis(lift_ms, ScrollAxis::Vertical, [0.0, -0.0]);
+        tracker.axis_source(ScrollSourceKind::Finger);
+        tracker.axis_stop(lift_ms, ScrollAxis::Vertical);
+        tracker.frame(now)
+    }
+
+    #[test]
+    fn hyprland_lift_with_zero_axis_and_axis_stop_starts_coast() {
+        let mut tracker = ScrollTracker::default();
+        let start = Instant::now();
+        let lift = hyprland_vertical_flick(&mut tracker, 0, 20, -20.0, start);
+        assert_eq!(
+            lift,
+            FrameResult {
+                events: vec![(FrameDelta::Pixels([0.0, 0.0]), Phase::Ended)],
+                start_coast: true,
+            }
+        );
+        assert!(tracker.is_coasting());
+
+        let mut travelled = 0.0;
+        let mut at = start;
+        while let Some((delta, going)) = tracker.step_coast(at) {
+            travelled += delta[1];
+            if !going {
+                break;
+            }
+            at += Duration::from_millis(16);
+        }
+        assert!((travelled - (-2000.0 / 4.0)).abs() < 1.0, "{travelled}");
+        assert!(!tracker.is_coasting());
+
+        // A second flick begins cleanly with `Started`, not stuck in `Moved`.
+        let second = hyprland_vertical_flick(&mut tracker, 1000, 16, -20.0, at);
+        assert!(second.start_coast);
+    }
+
+    #[test]
+    fn standard_wayland_order_source_before_axis_coasts() {
+        for include_source_on_stop in [true, false] {
+            let mut tracker = ScrollTracker::default();
+            let start = Instant::now();
+            for step in 0..16 {
+                tracker.axis_source(ScrollSourceKind::Finger);
+                tracker.axis(step * 10, ScrollAxis::Vertical, [0.0, 20.0]);
+                let frame = tracker.frame(start);
+                assert_eq!(
+                    frame.events[0].1,
+                    if step == 0 {
+                        Phase::Started
+                    } else {
+                        Phase::Moved
+                    }
+                );
+            }
+            // Lift frame with `axis_source` (as wlroots/Mutter send on v5+)
+            // and with `axis_source` omitted.
+            if include_source_on_stop {
+                tracker.axis_source(ScrollSourceKind::Finger);
+            }
+            tracker.axis_stop(160, ScrollAxis::Vertical);
+            let lift = tracker.frame(start);
+            assert_eq!(
+                lift,
+                FrameResult {
+                    events: vec![(FrameDelta::Pixels([0.0, 0.0]), Phase::Ended)],
+                    start_coast: true,
+                }
+            );
+            assert!(tracker.is_coasting());
+        }
+    }
+
+    #[test]
+    fn hyprland_wheel_and_touchpad_transitions_respect_frame_source() {
+        let mut tracker = ScrollTracker::default();
+        let now = Instant::now();
+
+        // Wheel first (Hyprland order: `axis` before `axis_source(Wheel)`).
+        tracker.axis(10, ScrollAxis::Vertical, [0.0, -45.0]);
+        tracker.axis_source(ScrollSourceKind::Wheel);
+        tracker.discrete([0.0, -3.0]);
+        assert_eq!(
+            tracker.frame(now),
+            FrameResult {
+                events: vec![(FrameDelta::Lines([0.0, -3.0]), Phase::Moved)],
+                start_coast: false,
+            }
+        );
+
+        // Immediately switch to touchpad: first frame must not be dropped.
+        tracker.axis(20, ScrollAxis::Vertical, [0.0, -15.0]);
+        tracker.axis_source(ScrollSourceKind::Finger);
+        assert_eq!(
+            tracker.frame(now),
+            FrameResult {
+                events: vec![(FrameDelta::Pixels([0.0, -15.0]), Phase::Started)],
+                start_coast: false,
+            }
+        );
+        tracker.axis(30, ScrollAxis::Vertical, [0.0, -15.0]);
+        tracker.axis_source(ScrollSourceKind::Finger);
+        tracker.frame(now);
+        tracker.axis(40, ScrollAxis::Vertical, [0.0, 0.0]);
+        tracker.axis_source(ScrollSourceKind::Finger);
+        tracker.axis_stop(40, ScrollAxis::Vertical);
+        assert!(tracker.frame(now).start_coast);
+
+        // Immediately switch back to wheel: emits `Lines`, not `Pixels`, and
+        // ends the active coast.
+        tracker.axis(50, ScrollAxis::Vertical, [0.0, -45.0]);
+        tracker.axis_source(ScrollSourceKind::Wheel);
+        tracker.discrete([0.0, -3.0]);
+        assert_eq!(
+            tracker.frame(now),
+            FrameResult {
+                events: vec![(FrameDelta::Lines([0.0, -3.0]), Phase::Moved)],
+                start_coast: false,
+            }
+        );
+        assert!(!tracker.is_coasting());
+
+        // Unknown source with discrete falls back to `Lines`; `Other` (such as
+        // TrackPoint `Continuous`) uses `Pixels` without finger phases/coasting.
+        tracker.axis(60, ScrollAxis::Vertical, [0.0, -45.0]);
+        tracker.discrete([0.0, -3.0]);
+        assert_eq!(
+            tracker.frame(now).events,
+            vec![(FrameDelta::Lines([0.0, -3.0]), Phase::Moved)]
+        );
+
+        tracker.axis(70, ScrollAxis::Vertical, [0.0, -15.0]);
+        tracker.axis_source(ScrollSourceKind::Other);
+        assert_eq!(
+            tracker.frame(now).events,
+            vec![(FrameDelta::Pixels([0.0, -15.0]), Phase::Moved)]
+        );
+        tracker.axis_source(ScrollSourceKind::Other);
+        tracker.axis_stop(80, ScrollAxis::Vertical);
+        let stop = tracker.frame(now);
+        assert!(stop.events.is_empty());
+        assert!(!stop.start_coast);
+    }
+
+    #[test]
+    fn non_finger_axis_stop_does_not_end_active_finger_gesture() {
+        let mut tracker = ScrollTracker::default();
+        let now = Instant::now();
+        for step in 0..10 {
+            tracker.axis(step * 10, ScrollAxis::Vertical, [0.0, 20.0]);
+            tracker.axis_source(ScrollSourceKind::Finger);
+            tracker.frame(now);
+        }
+        // A TrackPoint (`Other`) stop must not terminate the touchpad gesture.
+        tracker.axis_source(ScrollSourceKind::Other);
+        tracker.axis_stop(100, ScrollAxis::Vertical);
+        assert_eq!(tracker.frame(now), FrameResult::default());
+        assert!(!tracker.is_coasting());
+
+        // Finger lift still ends the gesture and coasts.
+        tracker.axis_source(ScrollSourceKind::Finger);
+        tracker.axis_stop(110, ScrollAxis::Vertical);
+        let lift = tracker.frame(now);
+        assert_eq!(
+            lift,
+            FrameResult {
+                events: vec![(FrameDelta::Pixels([0.0, 0.0]), Phase::Ended)],
+                start_coast: true,
+            }
+        );
+    }
+
+    #[test]
+    fn diagonal_scroll_waits_for_both_axes_to_stop() {
+        let mut tracker = ScrollTracker::default();
+        let now = Instant::now();
+        for step in 0..10 {
+            let t = step * 10;
+            tracker.axis(t, ScrollAxis::Vertical, [0.0, 20.0]);
+            tracker.axis(t, ScrollAxis::Horizontal, [5.0, 0.0]);
+            tracker.axis_source(ScrollSourceKind::Finger);
+            tracker.frame(now);
+        }
+        // Horizontal stops while vertical keeps moving (Hyprland sends 0 for H).
+        tracker.axis(100, ScrollAxis::Vertical, [0.0, 20.0]);
+        tracker.axis(100, ScrollAxis::Horizontal, [0.0, 0.0]);
+        tracker.axis_source(ScrollSourceKind::Finger);
+        tracker.axis_stop(100, ScrollAxis::Horizontal);
+        let partial = tracker.frame(now);
+        assert_eq!(
+            partial,
+            FrameResult {
+                events: vec![(FrameDelta::Pixels([0.0, 20.0]), Phase::Moved)],
+                start_coast: false,
+            }
+        );
+        assert!(!tracker.is_coasting());
+
+        // Vertical lifts now: gesture ends and coasts.
+        tracker.axis(110, ScrollAxis::Vertical, [0.0, 0.0]);
+        tracker.axis_source(ScrollSourceKind::Finger);
+        tracker.axis_stop(110, ScrollAxis::Vertical);
+        let lift = tracker.frame(now);
+        assert_eq!(
+            lift,
+            FrameResult {
+                events: vec![(FrameDelta::Pixels([0.0, 0.0]), Phase::Ended)],
+                start_coast: true,
+            }
+        );
+    }
+
+    #[test]
+    fn single_frame_flick_emits_started_and_ended_without_sticking() {
+        let mut tracker = ScrollTracker::default();
+        let now = Instant::now();
+        tracker.axis(10, ScrollAxis::Vertical, [0.0, -20.0]);
+        tracker.axis_source(ScrollSourceKind::Finger);
+        tracker.axis_stop(10, ScrollAxis::Vertical);
+        assert_eq!(
+            tracker.frame(now),
+            FrameResult {
+                events: vec![
+                    (FrameDelta::Pixels([0.0, -20.0]), Phase::Started),
+                    (FrameDelta::Pixels([0.0, 0.0]), Phase::Ended),
+                ],
+                start_coast: false,
+            }
+        );
+
+        // Next scroll starts fresh with `Started`.
+        tracker.axis(50, ScrollAxis::Vertical, [0.0, -20.0]);
+        tracker.axis_source(ScrollSourceKind::Finger);
+        assert_eq!(
+            tracker.frame(now).events,
+            vec![(FrameDelta::Pixels([0.0, -20.0]), Phase::Started)]
+        );
+    }
+
+    #[test]
+    fn shift_remapped_vertical_scroll_stops_on_raw_vertical_axis_stop() {
+        let mut tracker = ScrollTracker::default();
+        let now = Instant::now();
+        for step in 0..16 {
+            let t = step * 10;
+            tracker.axis(t, ScrollAxis::Vertical, [-20.0, 0.0]);
+            tracker.axis_source(ScrollSourceKind::Finger);
+            tracker.frame(now);
+        }
+        tracker.axis(160, ScrollAxis::Vertical, [0.0, 0.0]);
+        tracker.axis_source(ScrollSourceKind::Finger);
+        tracker.axis_stop(160, ScrollAxis::Vertical);
+        let lift = tracker.frame(now);
+        assert_eq!(
+            lift,
+            FrameResult {
+                events: vec![(FrameDelta::Pixels([0.0, 0.0]), Phase::Ended)],
+                start_coast: true,
+            }
+        );
+        let (delta, _) = tracker
+            .step_coast(now + Duration::from_millis(16))
+            .expect("horizontal coast step");
+        assert!(delta[0] < -10.0, "{delta:?}");
+        assert_eq!(delta[1], 0.0);
+    }
+
+    #[test]
+    fn stray_zero_and_unstarted_stop_do_nothing() {
+        let mut tracker = ScrollTracker::default();
+        let now = Instant::now();
+        tracker.axis(10, ScrollAxis::Vertical, [0.0, 0.0]);
+        tracker.discrete([0.0, 0.0]);
+        tracker.axis_source(ScrollSourceKind::Finger);
+        tracker.axis_stop(10, ScrollAxis::Vertical);
+        assert_eq!(tracker.frame(now), FrameResult::default());
+        assert!(!tracker.is_coasting());
+    }
+
+    #[test]
+    fn hold_catch_let_go_and_click_or_wheel_end_coast() {
+        let mut tracker = ScrollTracker::default();
+        let start = Instant::now();
+
+        // Catch with hold, let go without scrolling: coast stops and speed is forgotten.
+        assert!(hyprland_vertical_flick(&mut tracker, 0, 16, 20.0, start).start_coast);
+        tracker.catch_coast(start);
+        assert!(!tracker.is_coasting());
+        tracker.let_go();
+
+        let t1 = start + Duration::from_secs(1);
+        assert!(hyprland_vertical_flick(&mut tracker, 1000, 16, 20.0, t1).start_coast);
+        let (step_plain, _) = tracker
+            .step_coast(t1 + Duration::from_millis(16))
+            .expect("plain coast");
+
+        // End with a click/pinch.
+        tracker.end_coast();
+        assert!(!tracker.is_coasting());
+
+        // Wheel frame with zero discrete delta still ends an active coast.
+        let t2 = t1 + Duration::from_secs(60);
+        assert!(hyprland_vertical_flick(&mut tracker, 61_000, 16, 20.0, t2).start_coast);
+        tracker.axis(61_200, ScrollAxis::Vertical, [0.0, -15.0]);
+        tracker.axis_source(ScrollSourceKind::Wheel);
+        tracker.discrete([0.0, 0.0]);
+        assert_eq!(tracker.frame(t2), FrameResult::default());
+        assert!(!tracker.is_coasting());
+
+        // A finger flick that catches an active coast adds its speed.
+        let t3 = t2 + Duration::from_secs(60);
+        assert!(hyprland_vertical_flick(&mut tracker, 121_000, 16, 20.0, t3).start_coast);
+        assert!(hyprland_vertical_flick(&mut tracker, 121_300, 16, 20.0, t3).start_coast);
+        let (step_boosted, _) = tracker
+            .step_coast(t3 + Duration::from_millis(16))
+            .expect("boosted coast");
+        assert!(
+            step_boosted[1] > step_plain[1] * 1.8,
+            "expected boosted coast ({step_boosted:?}) to exceed plain ({step_plain:?})"
+        );
     }
 }
